@@ -1,56 +1,115 @@
 #!/usr/bin/env python3
-"""Write the entry image to the make.fun output directory.
+"""Entrypoint for the news-image Dec 5 v2 bounty entry.
 
-The entry image (entry.png, a newspaper front page summing up the world
-news of Saturday 5 December 2026) is stored in this repository next to
-this program. This program only validates it and copies it to the output
-location make.fun expects: $MAKEFUN_OUTPUT_DIR/entry.png, or
-/output/entry.png when that variable is unset.
+The rendered front page already exists as ``entry.png`` next to this file
+(it is drawn by ``render_v2.py``). This program does one small, honest job:
+confirm the file really is the 1024x1024 PNG the bounty asks for, then place
+an identical copy where the harness expects it.
 
-Standard library only, no network, no randomness: the same input file
-always produces the same output bytes, so the two grader runs agree.
+Standard library only. No network access, no image libraries, no
+re-rendering — the bytes are copied verbatim, so the delivered image is
+exactly the one that was reviewed.
 """
+
 import os
+import shutil
+import struct
 import sys
+from pathlib import Path
 
-MAX_BYTES = 1_048_576  # 1 MiB, the competition's file-size cap
-PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+# The bounty fixes the page size: one square image, 1024 pixels a side.
+WANTED_WIDTH = 1024
+WANTED_HEIGHT = 1024
+
+# A PNG always starts with these eight bytes, then an IHDR chunk whose
+# first eight payload bytes are the width and height (big-endian u32).
+PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+IHDR_TAG = b"IHDR"
+IHDR_PAYLOAD_LEN = 13
+
+SOURCE_NAME = "entry.png"
+DEFAULT_DEST_DIR = "/output"
 
 
-def fail(message):
-    print("error: " + message, file=sys.stderr)
+def die(reason):
+    """Print an error to stderr and stop with a nonzero exit code."""
+    print(f"main.py: ERROR: {reason}", file=sys.stderr)
     sys.exit(1)
 
 
+def source_image_path():
+    """The entry.png sitting in the same directory as this script."""
+    here = Path(__file__).resolve().parent
+    return here / SOURCE_NAME
+
+
+def read_png_size(path):
+    """Return (width, height, bit_depth, color_type) from a PNG header.
+
+    Raises ValueError when the file is not a readable PNG. Colour type 2
+    means truecolour RGB, which is what this entry must be; palette or
+    greyscale images are rejected by the caller.
+    """
+    try:
+        with open(path, "rb") as handle:
+            head = handle.read(8 + 4 + 4 + IHDR_PAYLOAD_LEN)
+    except OSError as exc:
+        raise ValueError(f"cannot read {path}: {exc}") from exc
+    if len(head) < 8 + 4 + 4 + IHDR_PAYLOAD_LEN:
+        raise ValueError(f"{path} is too short to be a PNG file")
+    if head[:8] != PNG_MAGIC:
+        raise ValueError(f"{path} does not start with a PNG signature")
+    chunk_len = struct.unpack(">I", head[8:12])[0]
+    chunk_tag = head[12:16]
+    if chunk_tag != IHDR_TAG or chunk_len != IHDR_PAYLOAD_LEN:
+        raise ValueError(f"{path} has no valid IHDR chunk first")
+    width, height = struct.unpack(">II", head[16:24])
+    bit_depth = head[24]
+    color_type = head[25]
+    return width, height, bit_depth, color_type
+
+
+def destination_dir():
+    """Where the harness wants the image; /output unless overridden."""
+    return Path(os.environ.get("MAKEFUN_OUTPUT_DIR") or DEFAULT_DEST_DIR)
+
+
 def main():
-    here = os.path.dirname(os.path.abspath(__file__))
-    source = os.path.join(here, "entry.png")
+    src = source_image_path()
+    if not src.is_file():
+        die(f"source image missing: {src}")
 
     try:
-        with open(source, "rb") as handle:
-            image = handle.read()
-    except OSError as exc:
-        fail("cannot read %s: %s" % (source, exc))
+        width, height, bit_depth, color_type = read_png_size(src)
+    except ValueError as exc:
+        die(str(exc))
 
-    if not image.startswith(PNG_SIGNATURE):
-        fail("entry.png is not a PNG file (bad signature)")
-    if len(image) > MAX_BYTES:
-        fail("entry.png is %d bytes, over the 1 MiB cap" % len(image))
+    if (width, height) != (WANTED_WIDTH, WANTED_HEIGHT):
+        die(
+            f"source image is {width}x{height}, "
+            f"but the bounty requires {WANTED_WIDTH}x{WANTED_HEIGHT}"
+        )
 
-    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
+    if color_type != 2 or bit_depth != 8:
+        die(
+            f"source image is colour type {color_type} at {bit_depth}-bit depth, "
+            "but the entry must be an 8-bit truecolour (RGB) PNG"
+        )
+
+    dest_dir = destination_dir()
     try:
-        os.makedirs(out_dir, exist_ok=True)
+        dest_dir.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
-        fail("cannot create output directory %s: %s" % (out_dir, exc))
+        die(f"cannot create output directory {dest_dir}: {exc}")
 
-    destination = os.path.join(out_dir, "entry.png")
+    dest = dest_dir / SOURCE_NAME
     try:
-        with open(destination, "wb") as handle:
-            handle.write(image)
+        shutil.copyfile(src, dest)
     except OSError as exc:
-        fail("cannot write %s: %s" % (destination, exc))
+        die(f"cannot copy {src} to {dest}: {exc}")
 
-    print("wrote %s (%d bytes)" % (destination, len(image)))
+    size = dest.stat().st_size
+    print(f"Wrote {dest} ({size} bytes)")
 
 
 if __name__ == "__main__":
